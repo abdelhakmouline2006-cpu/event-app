@@ -1,0 +1,227 @@
+DROP DATABASE IF EXISTS event_app;
+CREATE DATABASE event_app;
+USE event_app;
+
+-- 1. TABLES
+CREATE TABLE users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    email VARCHAR(100) UNIQUE NOT NULL,
+    password VARCHAR(255) NOT NULL,
+    role ENUM('user', 'admin') DEFAULT 'user'
+);
+
+CREATE TABLE events (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    title VARCHAR(150) NOT NULL,
+    description TEXT,
+    date DATE NOT NULL,
+    capacity INT DEFAULT 50, -- Capacité max
+    status ENUM('ouvert', 'complet', 'annule', 'cloture') DEFAULT 'ouvert',
+    avg_rating DECIMAL(3,2) DEFAULT 0.00
+);
+
+CREATE TABLE participations (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    event_id INT NOT NULL,
+    registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE,
+    UNIQUE(user_id, event_id)
+);
+
+CREATE TABLE evaluations (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    event_id INT NOT NULL,
+    rating INT CHECK (rating BETWEEN 1 AND 5),
+    comment TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id),
+    FOREIGN KEY (event_id) REFERENCES events(id)
+);
+
+CREATE TABLE logs_actions (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    action_type VARCHAR(50),
+    details VARCHAR(255),
+    action_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- INSERT ADMIN
+INSERT INTO users (name, email, password, role) 
+VALUES ('Admin', 'admin@test.com', '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin');
+
+-- =============================================
+-- A. FONCTIONS STOCKÉES (Min 3)
+-- =============================================
+
+DELIMITER $$
+
+-- 1. Vérifier si complet
+CREATE FUNCTION fc_est_complet(p_event_id INT) RETURNS BOOLEAN
+DETERMINISTIC
+BEGIN
+    DECLARE nb INT;
+    DECLARE cap INT;
+    SELECT COUNT(*) INTO nb FROM participations WHERE event_id = p_event_id;
+    SELECT capacity INTO cap FROM events WHERE id = p_event_id;
+    RETURN nb >= cap;
+END$$
+
+-- 2. Calculer places restantes
+CREATE FUNCTION fc_places_restantes(p_event_id INT) RETURNS INT
+DETERMINISTIC
+BEGIN
+    DECLARE nb INT;
+    DECLARE cap INT;
+    SELECT COUNT(*) INTO nb FROM participations WHERE event_id = p_event_id;
+    SELECT capacity INTO cap FROM events WHERE id = p_event_id;
+    RETURN (cap - nb);
+END$$
+
+-- 3. Obtenir note moyenne (redondant avec la colonne mais utile pour le prof)
+CREATE FUNCTION fc_get_moyenne(p_event_id INT) RETURNS DECIMAL(3,2)
+DETERMINISTIC
+BEGIN
+    DECLARE moy DECIMAL(3,2);
+    SELECT IFNULL(AVG(rating), 0) INTO moy FROM evaluations WHERE event_id = p_event_id;
+    RETURN moy;
+END$$
+
+-- =============================================
+-- B. PROCÉDURES STOCKÉES (Min 3)
+-- =============================================
+
+-- 1. Inscription sécurisée
+CREATE PROCEDURE sp_inscription(IN p_user_id INT, IN p_event_id INT)
+BEGIN
+    IF fc_est_complet(p_event_id) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Événement complet';
+    ELSE
+        INSERT INTO participations (user_id, event_id) VALUES (p_user_id, p_event_id);
+    END IF;
+END$$
+
+-- 2. Annulation
+CREATE PROCEDURE sp_annulation(IN p_user_id INT, IN p_event_id INT)
+BEGIN
+    DELETE FROM participations WHERE user_id = p_user_id AND event_id = p_event_id;
+END$$
+
+-- 3. Ajouter évaluation
+CREATE PROCEDURE sp_noter_event(IN p_user_id INT, IN p_event_id INT, IN p_note INT, IN p_comment TEXT)
+BEGIN
+    INSERT INTO evaluations (user_id, event_id, rating, comment) VALUES (p_user_id, p_event_id, p_note, p_comment);
+END$$
+
+-- =============================================
+-- C. CURSEURS (Min 3) - Pour Maintenance/Admin
+-- =============================================
+
+-- 1. Archiver les vieux événements (Les mettre en 'cloture')
+CREATE PROCEDURE sp_cursor_archiver_vieux_events()
+BEGIN
+    DECLARE done INT DEFAULT FALSE;
+    DECLARE ev_id INT;
+    DECLARE cur1 CURSOR FOR SELECT id FROM events WHERE date < CURDATE() AND status != 'cloture';
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+
+    OPEN cur1;
+    read_loop: LOOP
+        FETCH cur1 INTO ev_id;
+        IF done THEN LEAVE read_loop; END IF;
+        
+        UPDATE events SET status = 'cloture' WHERE id = ev_id;
+        INSERT INTO logs_actions (action_type, details) VALUES ('ARCHIVAGE', CONCAT('Event cloturé ID: ', ev_id));
+    END LOOP;
+    CLOSE cur1;
+END$$
+
+-- 2. Recalculer toutes les moyennes (Maintenance)
+CREATE PROCEDURE sp_cursor_recalc_moyennes()
+BEGIN
+    DECLARE done INT DEFAULT FALSE;
+    DECLARE ev_id INT;
+    DECLARE cur2 CURSOR FOR SELECT id FROM events;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+
+    OPEN cur2;
+    loop_calc: LOOP
+        FETCH cur2 INTO ev_id;
+        IF done THEN LEAVE loop_calc; END IF;
+        UPDATE events SET avg_rating = fc_get_moyenne(ev_id) WHERE id = ev_id;
+    END LOOP;
+    CLOSE cur2;
+END$$
+
+-- 3. Audit : Compter participants pour log
+CREATE PROCEDURE sp_cursor_audit_participants()
+BEGIN
+    DECLARE done INT DEFAULT FALSE;
+    DECLARE ev_title VARCHAR(150);
+    DECLARE nb INT;
+    DECLARE cur3 CURSOR FOR SELECT title, (SELECT COUNT(*) FROM participations WHERE event_id=events.id) FROM events;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+
+    OPEN cur3;
+    loop_audit: LOOP
+        FETCH cur3 INTO ev_title, nb;
+        IF done THEN LEAVE loop_audit; END IF;
+        INSERT INTO logs_actions (action_type, details) VALUES ('AUDIT', CONCAT('Event: ', ev_title, ' - Inscrits: ', nb));
+    END LOOP;
+    CLOSE cur3;
+END$$
+
+-- =============================================
+-- D. DÉCLENCHEURS / TRIGGERS (Min 6)
+-- =============================================
+
+-- 1. Log après inscription
+CREATE TRIGGER trg_after_inscription AFTER INSERT ON participations
+FOR EACH ROW
+BEGIN
+    INSERT INTO logs_actions (action_type, details) VALUES ('INSCRIPTION', CONCAT('User ', NEW.user_id, ' -> Event ', NEW.event_id));
+END$$
+
+-- 2. Log après désinscription
+CREATE TRIGGER trg_after_desinscription AFTER DELETE ON participations
+FOR EACH ROW
+BEGIN
+    INSERT INTO logs_actions (action_type, details) VALUES ('DESINSCRIPTION', CONCAT('User ', OLD.user_id, ' quitté Event ', OLD.event_id));
+END$$
+
+-- 3. Empêcher inscription si complet (Sécurité supplémentaire)
+CREATE TRIGGER trg_check_capacity_before_insert BEFORE INSERT ON participations
+FOR EACH ROW
+BEGIN
+    IF fc_est_complet(NEW.event_id) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Impossible: Événement complet (Trigger)';
+    END IF;
+END$$
+
+-- 4. Mise à jour statut auto : Si places = 0 -> Complet
+CREATE TRIGGER trg_update_status_full AFTER INSERT ON participations
+FOR EACH ROW
+BEGIN
+    IF fc_places_restantes(NEW.event_id) <= 0 THEN
+        UPDATE events SET status = 'complet' WHERE id = NEW.event_id;
+    END IF;
+END$$
+
+-- 5. Mise à jour statut auto : Si annulation -> Ouvert
+CREATE TRIGGER trg_update_status_open AFTER DELETE ON participations
+FOR EACH ROW
+BEGIN
+    UPDATE events SET status = 'ouvert' WHERE id = OLD.event_id AND status = 'complet';
+END$$
+
+-- 6. Recalcul moyenne après note
+CREATE TRIGGER trg_update_avg_after_rating AFTER INSERT ON evaluations
+FOR EACH ROW
+BEGIN
+    UPDATE events SET avg_rating = fc_get_moyenne(NEW.event_id) WHERE id = NEW.event_id;
+END$$
+
+DELIMITER ;

@@ -1,0 +1,21 @@
+Règles de gestion
+
+Un utilisateur peut s’inscrire à plusieurs événements
+
+Un utilisateur ne peut pas s’inscrire deux fois au même événement
+
+Un événement a une capacité maximale
+
+Si la capacité est atteinte, l’événement devient complet
+
+Une inscription est impossible si l’événement est complet
+
+Lors d’une annulation, l’événement redevient ouvert
+
+Un utilisateur peut noter un événement après participation
+
+La note moyenne est automatiquement recalculée
+
+Les anciens événements sont automatiquement archivés
+
+Toutes les actions sont tracées dans des logs
